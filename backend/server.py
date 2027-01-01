@@ -56,6 +56,8 @@ app = FastAPI(title="Run Window Coach API", version="1.0.0")
 _allowed_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://run-window-coach.vercel.app",
+    "https://run-window-coach-rithwik16.vercel.app",
 ]
 _extra_origin = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
 if _extra_origin and _extra_origin not in _allowed_origins:
@@ -245,6 +247,15 @@ def _match_hour_by_inputs(
         ):
             return row["time"]
     return None
+
+
+@app.get("/")
+async def root() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "run-window-coach-api",
+        "ready": _is_api_key_configured(),
+    }
 
 
 @app.get("/api/health")
