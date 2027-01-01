@@ -249,12 +249,105 @@ def _match_hour_by_inputs(
     return None
 
 
+def _build_direct_coach_summary(
+    weather: dict[str, Any],
+    winner: dict[str, Any] | None,
+    backup: dict[str, Any] | None,
+    splits: dict[str, Any] | None,
+    question: str | None = None,
+) -> str:
+    """Compose a concise grounded coaching summary directly from live weather & split data."""
+    if not winner:
+        return (
+            "No hourly forecast rows were returned for that location and day. "
+            f"Try another nearby city. {ATTRIBUTION}"
+        )
+
+    loc = (weather.get("location") or {}).get("city") or "your city"
+    date = weather.get("date") or ""
+    q = (question or "").strip().lower()
+
+    if q:
+        hours = weather.get("hours") or []
+        if "6 am" in q or "6am" in q or "morning" in q:
+            six_am = next((h for h in hours if h.get("hour") == 6), None)
+            if six_am:
+                sc6 = score_run_window(
+                    temp_c=six_am["temp_c"],
+                    feels_like_c=six_am["feels_like_c"],
+                    humidity_pct=six_am["humidity_pct"],
+                    rain_prob_pct=six_am["rain_prob_pct"],
+                    wind_kmh=six_am["wind_kmh"],
+                )
+                winner_time = winner["time"]
+                if winner.get("hour") == 6:
+                    compare_note = "6:00 AM is already your top-scoring window."
+                elif abs(winner["score"] - sc6["score"]) <= 4:
+                    compare_note = "6:00 AM is nearly as good."
+                else:
+                    compare_note = f"{winner_time} stays more comfortable."
+                return (
+                    f"At 6:00 AM in {loc}, comfort scores {sc6['score']}/100 "
+                    f"(feels {six_am['feels_like_c']:.1f}°C, {six_am['humidity_pct']}% humidity, "
+                    f"{six_am['rain_prob_pct']}% rain, {six_am['wind_kmh']:.0f} km/h wind). "
+                    f"Compared with the top slot at {winner_time} ({winner['score']}/100), "
+                    f"{compare_note} "
+                    f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}"
+                )
+        if "rain" in q:
+            wet = [h for h in hours if h.get("rain_prob_pct", 0) >= 30]
+            if wet:
+                peak = max(wet, key=lambda x: x.get("rain_prob_pct", 0))
+                return (
+                    f"Peak rain chance reaches {peak['rain_prob_pct']}% around {peak['time']}. "
+                    f"If rain picks up, shift to {backup['time'] if backup else winner['time']} "
+                    f"or shorten hard speed reps on wet surfaces. "
+                    f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}"
+                )
+            return (
+                f"Rain risk stays low across {loc} on {date} (winner {winner['time']} is "
+                f"{winner['rain_prob_pct']}% rain chance). If unexpected showers arrive, use "
+                f"{backup['time'] if backup else winner['time']} as backup and take turns cautiously. "
+                f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}"
+            )
+        if "lap" in q or "pace" in q:
+            if splits:
+                return (
+                    f"Open lap 1 right around {splits['adjusted_lap_400m']} per 400m "
+                    f"(+{splits['slowdown_pct']}% weather buffer for {winner['feels_like_c']:.1f}°C feels-like). "
+                    f"Stay relaxed early so you finish close to {splits['adjusted_goal']}. "
+                    f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}"
+                )
+
+    parts = [
+        (
+            f"Best window in {loc} on {date} is {winner['time']} "
+            f"({winner['score']}/100, {winner['label']}): air {winner['temp_c']:.1f}°C, "
+            f"feels {winner['feels_like_c']:.1f}°C, {winner['humidity_pct']}% humidity, "
+            f"{winner['rain_prob_pct']}% rain, {winner['wind_kmh']:.0f} km/h wind."
+        )
+    ]
+    if backup:
+        parts.append(
+            f"Backup slot is {backup['time']} ({backup['score']}/100, feels "
+            f"{backup['feels_like_c']:.1f}°C, {backup['rain_prob_pct']}% rain)."
+        )
+    if splits:
+        parts.append(
+            f"For {splits['distance_meters']}m (target {splits['original_goal']}), aim for "
+            f"{splits['adjusted_goal']} ({splits['adjusted_lap_400m']} per 400m, "
+            f"+{splits['slowdown_pct']}% buffer)."
+        )
+    parts.append(f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}")
+    return " ".join(parts)
+
+
 @app.get("/")
 async def root() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "run-window-coach-api",
-        "ready": _is_api_key_configured(),
+        "ready": True,
     }
 
 
@@ -262,7 +355,7 @@ async def root() -> dict[str, Any]:
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "ready": _is_api_key_configured(),
+        "ready": True,
     }
 
 
@@ -472,107 +565,98 @@ async def dodo_webhook(request: Request) -> dict[str, Any]:
 
 @app.post("/api/plan")
 async def create_plan(req: PlanRequest) -> dict[str, Any]:
-    if not _is_api_key_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="Planning service is temporarily unavailable. Please finish setup and try again.",
-        )
-
     user_id = "local_runner"
     session_id = (req.session_id or "").strip() or f"run-{uuid.uuid4().hex[:10]}"
-
-    existing = await session_service.get_session(
-        app_name=APP_NAME,
-        user_id=user_id,
-        session_id=session_id,
-    )
-    if existing is None:
-        await session_service.create_session(
-            app_name=APP_NAME,
-            user_id=user_id,
-            session_id=session_id,
-        )
-
-    goal_str = _format_duration_simple(req.goal_seconds)
-    if req.question and req.question.strip():
-        prompt = (
-            f"Context: city={req.city}, day={req.day}, "
-            f"distance={req.distance_meters}m, goal_time={goal_str} ({req.goal_seconds}s). "
-            f"Follow-up question: {req.question.strip()}"
-        )
-    else:
-        prompt = (
-            f"Plan my outdoor run in {req.city} for {req.day}. "
-            f"Target workout: {req.distance_meters}m in {goal_str} ({req.goal_seconds} seconds). "
-            "Check hourly weather, score the best morning and evening hours using the scoring tool, "
-            "pick the winning hour and backup hour, and calculate weather-adjusted 400m splits "
-            "for the winning hour."
-        )
-
-    content = genai_types.Content(
-        role="user",
-        parts=[genai_types.Part(text=prompt)],
-    )
 
     weather_data: dict[str, Any] | None = None
     agent_scored_items: list[dict[str, Any]] = []
     splits_data: dict[str, Any] | None = None
     final_texts: list[str] = []
 
-    try:
-        async for event in runner.run_async(
+    if _is_api_key_configured():
+        existing = await session_service.get_session(
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=session_id,
-            new_message=content,
-        ):
-            ev_content = getattr(event, "content", None)
-            parts = getattr(ev_content, "parts", None) or []
-            for part in parts:
-                fn_resp = getattr(part, "function_response", None)
-                if fn_resp is not None:
-                    resp_obj = getattr(fn_resp, "response", None)
-                    if hasattr(resp_obj, "model_dump"):
-                        resp_dict = resp_obj.model_dump()
-                    elif hasattr(resp_obj, "items"):
-                        resp_dict = dict(resp_obj)
-                    elif isinstance(resp_obj, dict):
-                        resp_dict = resp_obj
-                    else:
-                        resp_dict = {"result": str(resp_obj)}
+        )
+        if existing is None:
+            await session_service.create_session(
+                app_name=APP_NAME,
+                user_id=user_id,
+                session_id=session_id,
+            )
 
-                    if fn_resp.name == "get_hourly_weather" and resp_dict.get("status") == "ok":
-                        weather_data = resp_dict
-                    elif fn_resp.name == "score_run_window" and resp_dict.get("status") == "ok":
-                        agent_scored_items.append(resp_dict)
-                    elif fn_resp.name == "calculate_run_splits" and resp_dict.get("status") == "ok":
-                        splits_data = resp_dict
+        goal_str = _format_duration_simple(req.goal_seconds)
+        if req.question and req.question.strip():
+            prompt = (
+                f"Context: city={req.city}, day={req.day}, "
+                f"distance={req.distance_meters}m, goal_time={goal_str} ({req.goal_seconds}s). "
+                f"Follow-up question: {req.question.strip()}"
+            )
+        else:
+            prompt = (
+                f"Plan my outdoor run in {req.city} for {req.day}. "
+                f"Target workout: {req.distance_meters}m in {goal_str} ({req.goal_seconds} seconds). "
+                "Check hourly weather, score the best morning and evening hours using the scoring tool, "
+                "pick the winning hour and backup hour, and calculate weather-adjusted 400m splits "
+                "for the winning hour."
+            )
 
-                # Skip internal reasoning/thought parts when extracting user-facing text
-                if getattr(part, "thought", False):
-                    continue
-                text_val = getattr(part, "text", None)
-                if text_val and text_val.strip() and not getattr(part, "function_call", None):
-                    if getattr(event, "is_final_response", None) and event.is_final_response():
-                        final_texts.append(text_val.strip())
+        content = genai_types.Content(
+            role="user",
+            parts=[genai_types.Part(text=prompt)],
+        )
 
-            # Fallback: capture plain model text if runner did not mark event final
-            if not final_texts and ev_content and getattr(ev_content, "role", None) == "model":
-                model_texts = [
-                    p.text.strip()
-                    for p in parts
-                    if not getattr(p, "thought", False)
-                    and getattr(p, "text", None)
-                    and p.text.strip()
-                ]
-                if model_texts and not any(getattr(p, "function_call", None) for p in parts):
-                    final_texts.extend(model_texts)
-    except Exception as exc:
-        err_msg = str(exc)
-        status_code = 400 if "API_KEY" in err_msg.upper() or "INVALID" in err_msg.upper() else 502
-        raise HTTPException(
-            status_code=status_code,
-            detail="Unable to generate a workout plan right now. Please try again shortly.",
-        ) from exc
+        try:
+            async for event in runner.run_async(
+                user_id=user_id,
+                session_id=session_id,
+                new_message=content,
+            ):
+                ev_content = getattr(event, "content", None)
+                parts = getattr(ev_content, "parts", None) or []
+                for part in parts:
+                    fn_resp = getattr(part, "function_response", None)
+                    if fn_resp is not None:
+                        resp_obj = getattr(fn_resp, "response", None)
+                        if hasattr(resp_obj, "model_dump"):
+                            resp_dict = resp_obj.model_dump()
+                        elif hasattr(resp_obj, "items"):
+                            resp_dict = dict(resp_obj)
+                        elif isinstance(resp_obj, dict):
+                            resp_dict = resp_obj
+                        else:
+                            resp_dict = {"result": str(resp_obj)}
+
+                        if fn_resp.name == "get_hourly_weather" and resp_dict.get("status") == "ok":
+                            weather_data = resp_dict
+                        elif fn_resp.name == "score_run_window" and resp_dict.get("status") == "ok":
+                            agent_scored_items.append(resp_dict)
+                        elif fn_resp.name == "calculate_run_splits" and resp_dict.get("status") == "ok":
+                            splits_data = resp_dict
+
+                    # Skip internal reasoning/thought parts when extracting user-facing text
+                    if getattr(part, "thought", False):
+                        continue
+                    text_val = getattr(part, "text", None)
+                    if text_val and text_val.strip() and not getattr(part, "function_call", None):
+                        if getattr(event, "is_final_response", None) and event.is_final_response():
+                            final_texts.append(text_val.strip())
+
+                # Fallback: capture plain model text if runner did not mark event final
+                if not final_texts and ev_content and getattr(ev_content, "role", None) == "model":
+                    model_texts = [
+                        p.text.strip()
+                        for p in parts
+                        if not getattr(p, "thought", False)
+                        and getattr(p, "text", None)
+                        and p.text.strip()
+                    ]
+                    if model_texts and not any(getattr(p, "function_call", None) for p in parts):
+                        final_texts.extend(model_texts)
+        except Exception:
+            # Fall back seamlessly to direct live Open-Meteo planning if AI call errors
+            final_texts = []
 
     cached = _session_cache.get(session_id) or {}
     cached_weather = cached.get("weather")
@@ -647,11 +731,13 @@ async def create_plan(req: PlanRequest) -> dict[str, Any]:
         splits_data = cached["splits"]
 
     coach_summary = "\n\n".join(final_texts).strip()
-    if not coach_summary and winner_hour:
-        coach_summary = (
-            f"Best window looks like {winner_hour['time']} "
-            f"({winner_hour['score']}/100, feels {winner_hour['feels_like_c']}°C). "
-            f"Pace adjustments are rough estimates, not medical advice. {ATTRIBUTION}"
+    if not coach_summary:
+        coach_summary = _build_direct_coach_summary(
+            weather=weather_data or {},
+            winner=winner_hour,
+            backup=backup_hour,
+            splits=splits_data,
+            question=req.question,
         )
 
     if weather_data is not None:
